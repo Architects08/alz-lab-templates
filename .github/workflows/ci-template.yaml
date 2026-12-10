@@ -133,7 +133,7 @@ jobs:
             -force \
             "$LOCK_ID"
 
-      - name: Check For Partially Created Hub Resources Missing From State
+      - name: Check For Existing Hub DNS Resources Missing From State
         id: check_recovery
         shell: bash
         run: |
@@ -142,21 +142,19 @@ jobs:
           trap 'rm -f -- "$state_file"' EXIT
           terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
 
-          rt_missing="false"
-          pip_missing="false"
-          if ! grep -Fqx 'module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this' "$state_file"; then
-            rt_missing="true"
-          fi
-          if ! grep -Fqx 'module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]' "$state_file"; then
-            pip_missing="true"
-          fi
-
           need_check="false"
-          if [ "$rt_missing" = "true" ] || [ "$pip_missing" = "true" ]; then
-            need_check="true"
-          fi
-          echo "rt_missing=${rt_missing}" >> "$GITHUB_OUTPUT"
-          echo "pip_missing=${pip_missing}" >> "$GITHUB_OUTPUT"
+          for addr in \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_outbound_endpoint.this["onprem"]' \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_dns_forwarding_ruleset.this["onprem-dns-forwarding-onprem"]' \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_forwarding_rule.this["onprem-dns-forwarding-onprem-corporate"]' \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_virtual_network_link.default["onprem-dns-forwarding-onprem"]' \
+            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].azapi_resource.private_dns_zone' \
+            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].module.virtual_network_links["auto_registration"].azapi_resource.private_dns_zone_network_link'; do
+            if ! grep -Fqx "$addr" "$state_file"; then
+              need_check="true"
+              break
+            fi
+          done
           echo "need_check=${need_check}" >> "$GITHUB_OUTPUT"
 
       - name: Sign in to Azure CLI For Recovery Import Check
@@ -167,45 +165,75 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Generate Declarative Import Blocks For Existing Hub Resources
+      - name: Generate Declarative Import Blocks For Existing Hub DNS Resources
         if: steps.check_recovery.outputs.need_check == 'true'
         shell: bash
         run: |
           set -euo pipefail
+          state_file="$(mktemp)"
+          trap 'rm -f -- "$state_file"' EXIT
+          terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
+
           import_file="${{inputs.root_module_folder_relative_path}}/_recovery_imports.tf"
           rm -f "$import_file"
 
-          if [ "${{ steps.check_recovery.outputs.rt_missing }}" = "true" ]; then
-            if az network route-table show               --subscription 6f05eb73-cfa6-4227-8b75-9f317e8048dd               --resource-group rg-hub-centralus               --name rt-hub-gw-centralus >/dev/null 2>&1; then
-              echo "Found rt-hub-gw-centralus in Azure; adding declarative import block."
-              cat >> "$import_file" <<'EOF'
-          import {
-            to = module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this
-            id = "/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/routeTables/rt-hub-gw-centralus"
+          add_import_if_exists() {
+            local addr="$1"
+            local arm_id="$2"
+            local check_api="$3"
+            local import_id="$4"
+
+            if grep -Fqx "$addr" "$state_file"; then
+              return 0
+            fi
+            if az rest --method GET --url "https://management.azure.com${arm_id}?api-version=${check_api}" >/dev/null 2>&1; then
+              echo "Found ${arm_id} in Azure; adding declarative import block."
+              printf 'import {\n  to = %s\n  id = "%s"\n}\n\n' "$addr" "$import_id" >> "$import_file"
+            fi
           }
 
-          EOF
-            fi
-          fi
+          sub="6f05eb73-cfa6-4227-8b75-9f317e8048dd"
 
-          if [ "${{ steps.check_recovery.outputs.pip_missing }}" = "true" ]; then
-            if az network public-ip show               --subscription 6f05eb73-cfa6-4227-8b75-9f317e8048dd               --resource-group rg-hub-centralus               --name pip-natgw-hub-centralus >/dev/null 2>&1; then
-              echo "Found pip-natgw-hub-centralus in Azure; adding declarative import block."
-              cat >> "$import_file" <<'EOF'
-          import {
-            to = module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]
-            id = "/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/publicIPAddresses/pip-natgw-hub-centralus?api-version=2025-03-01"
-          }
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_outbound_endpoint.this["onprem"]' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsResolvers/pdr-hub-dns-centralus/outboundEndpoints/dns-outbound" \
+            "2022-07-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsResolvers/pdr-hub-dns-centralus/outboundEndpoints/dns-outbound"
 
-          EOF
-            fi
-          fi
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_dns_forwarding_ruleset.this["onprem-dns-forwarding-onprem"]' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem" \
+            "2022-07-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem"
+
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_forwarding_rule.this["onprem-dns-forwarding-onprem-corporate"]' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/forwardingRules/corporate" \
+            "2022-07-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/forwardingRules/corporate"
+
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_virtual_network_link.default["onprem-dns-forwarding-onprem"]' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/virtualNetworkLinks/default-dns-forwarding-onprem" \
+            "2022-07-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/virtualNetworkLinks/default-dns-forwarding-onprem"
+
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].azapi_resource.private_dns_zone' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure" \
+            "2024-06-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure?api-version=2024-06-01"
+
+          add_import_if_exists \
+            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].module.virtual_network_links["auto_registration"].azapi_resource.private_dns_zone_network_link' \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure/virtualNetworkLinks/vnet-link-primary-auto-registration" \
+            "2024-06-01" \
+            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure/virtualNetworkLinks/vnet-link-primary-auto-registration?api-version=2024-06-01"
 
           if [ -f "$import_file" ]; then
-            sed -i 's/^          //' "$import_file"
             cat "$import_file"
           else
-            echo "No partially created Hub resources found in Azure; no import blocks needed."
+            echo "No unimported existing Hub DNS resources found in Azure."
           fi
 
       - name: Terraform Plan
