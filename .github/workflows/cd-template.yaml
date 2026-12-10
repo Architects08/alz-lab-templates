@@ -90,7 +90,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          existing_state="$(terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list)"
+          state_file="$(mktemp)"
+          trap 'rm -f -- "$state_file"' EXIT
+          terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
           to_remove=()
           for id in \
             1ff69a9b-0626-5b9c-865e-957420695c6d \
@@ -101,7 +103,7 @@ jobs:
             d08ef69f-f271-57d7-a058-c9f3fa7a429e \
             f052c295-f331-5108-83b8-05cb7c100cc3; do
             addr="module.management_groups[0].azapi_resource.policy_role_assignments[\"${id}\"]"
-            if printf '%s\n' "$existing_state" | grep -Fqx "$addr"; then
+            if grep -Fqx "$addr" "$state_file"; then
               to_remove+=("$addr")
             fi
           done
