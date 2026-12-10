@@ -86,7 +86,8 @@ jobs:
             -force \
             "$LOCK_ID"
 
-      - name: Import Partially Created Hub Resources (One-Time Recovery)
+      - name: Check For Partially Created Hub Resources Missing From State
+        id: check_recovery
         shell: bash
         run: |
           set -euo pipefail
@@ -94,24 +95,70 @@ jobs:
           trap 'rm -f -- "$state_file"' EXIT
           terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
 
-          rt_addr='module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this'
-          rt_id='/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/routeTables/rt-hub-gw-centralus'
-          if ! grep -Fqx "$rt_addr" "$state_file"; then
-            echo "Importing existing route table rt-hub-gw-centralus into state..."
-            terraform -chdir="${{inputs.root_module_folder_relative_path}}" import -input=false "$rt_addr" "$rt_id"
-          else
-            echo "rt-hub-gw-centralus is already in state."
+          rt_missing="false"
+          pip_missing="false"
+          if ! grep -Fqx 'module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this' "$state_file"; then
+            rt_missing="true"
+          fi
+          if ! grep -Fqx 'module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]' "$state_file"; then
+            pip_missing="true"
           fi
 
-          pip_addr='module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]'
-          pip_id='/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/publicIPAddresses/pip-natgw-hub-centralus?api-version=2025-03-01'
-          if ! grep -Fqx "$pip_addr" "$state_file"; then
-            echo "Checking if pip-natgw-hub-centralus exists in Azure to import into state..."
-            if ! terraform -chdir="${{inputs.root_module_folder_relative_path}}" import -input=false "$pip_addr" "$pip_id"; then
-              echo "pip-natgw-hub-centralus was not imported (not yet present in Azure); Terraform will create it."
+          need_check="false"
+          if [ "$rt_missing" = "true" ] || [ "$pip_missing" = "true" ]; then
+            need_check="true"
+          fi
+          echo "rt_missing=${rt_missing}" >> "$GITHUB_OUTPUT"
+          echo "pip_missing=${pip_missing}" >> "$GITHUB_OUTPUT"
+          echo "need_check=${need_check}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to Azure CLI For Recovery Import Check
+        if: steps.check_recovery.outputs.need_check == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Generate Declarative Import Blocks For Existing Hub Resources
+        if: steps.check_recovery.outputs.need_check == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          import_file="${{inputs.root_module_folder_relative_path}}/_recovery_imports.tf"
+          rm -f "$import_file"
+
+          if [ "${{ steps.check_recovery.outputs.rt_missing }}" = "true" ]; then
+            if az network route-table show               --subscription 6f05eb73-cfa6-4227-8b75-9f317e8048dd               --resource-group rg-hub-centralus               --name rt-hub-gw-centralus >/dev/null 2>&1; then
+              echo "Found rt-hub-gw-centralus in Azure; adding declarative import block."
+              cat >> "$import_file" <<'EOF'
+          import {
+            to = module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this
+            id = "/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/routeTables/rt-hub-gw-centralus"
+          }
+
+          EOF
             fi
+          fi
+
+          if [ "${{ steps.check_recovery.outputs.pip_missing }}" = "true" ]; then
+            if az network public-ip show               --subscription 6f05eb73-cfa6-4227-8b75-9f317e8048dd               --resource-group rg-hub-centralus               --name pip-natgw-hub-centralus >/dev/null 2>&1; then
+              echo "Found pip-natgw-hub-centralus in Azure; adding declarative import block."
+              cat >> "$import_file" <<'EOF'
+          import {
+            to = module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]
+            id = "/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/publicIPAddresses/pip-natgw-hub-centralus?api-version=2025-03-01"
+          }
+
+          EOF
+            fi
+          fi
+
+          if [ -f "$import_file" ]; then
+            sed -i 's/^          //' "$import_file"
+            cat "$import_file"
           else
-            echo "pip-natgw-hub-centralus is already in state."
+            echo "No partially created Hub resources found in Azure; no import blocks needed."
           fi
 
       - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
