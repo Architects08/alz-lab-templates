@@ -15,6 +15,10 @@ on:
         description: 'Terraform CLI Version'
         default: 'latest'
         type: string
+      force_unlock_lock_id:
+        description: 'Optional stale Terraform state lock ID to force-unlock before planning'
+        default: ''
+        type: string
 
 jobs:
   plan:
@@ -34,6 +38,8 @@ jobs:
       ARM_USE_OIDC: true
       TF_REGISTRY_CLIENT_TIMEOUT: 60
       TF_REGISTRY_DISCOVERY_RETRY: 5
+      GOGC: "30"
+      GOMEMLIMIT: "1500MiB"
 
     steps:
       - name: Checkout Code
@@ -63,6 +69,23 @@ jobs:
           done
           exit 1
 
+      - name: Force Unlock Stale State
+        if: inputs.force_unlock_lock_id != ''
+        shell: bash
+        env:
+          LOCK_ID: ${{ inputs.force_unlock_lock_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$LOCK_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "Invalid force_unlock_lock_id format: expected a 36-character GUID" >&2
+            exit 1
+          fi
+          terraform \
+            -chdir="${{inputs.root_module_folder_relative_path}}" \
+            force-unlock \
+            -force \
+            "$LOCK_ID"
+
       - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
         run: |
           # shellcheck disable=SC2086
@@ -71,6 +94,7 @@ jobs:
           plan \
           -out=tfplan \
           -input=false \
+          -parallelism=2 \
           ${{ inputs.terraform_action == 'destroy' && '-destroy' || '' }}
 
       - name: Create Module Artifact
@@ -119,6 +143,8 @@ jobs:
       AZAPI_RETRY_GET_AFTER_PUT_MAX_TIME: "60m" # Accounts for eventually consistent management group permissions propagation
       TF_REGISTRY_CLIENT_TIMEOUT: 60
       TF_REGISTRY_DISCOVERY_RETRY: 5
+      GOGC: "30"
+      GOMEMLIMIT: "1500MiB"
 
     steps:
       - name: Download a Build Artifact
@@ -157,4 +183,5 @@ jobs:
           apply \
           -input=false \
           -auto-approve \
+          -parallelism=2 \
           tfplan
