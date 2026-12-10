@@ -109,14 +109,6 @@ jobs:
             sleep 10
           done
           exit 1
-          
-      - name: Force Unlock Stale State (Temporary)
-        run: |
-          terraform \
-          -chdir="${{inputs.root_module_folder_relative_path}}" \
-          force-unlock \
-          -force \
-          19659af5-ddb6-341d-16fa-ada47c2aa01b
 
       - name: Terraform Plan
         id: plan
