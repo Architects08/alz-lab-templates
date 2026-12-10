@@ -86,32 +86,32 @@ jobs:
             -force \
             "$LOCK_ID"
 
-      - name: Remove Orphaned Policy Role Assignments From State (One-Time Cleanup)
+      - name: Import Partially Created Hub Resources (One-Time Recovery)
         shell: bash
         run: |
           set -euo pipefail
           state_file="$(mktemp)"
           trap 'rm -f -- "$state_file"' EXIT
           terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
-          to_remove=()
-          for id in \
-            1ff69a9b-0626-5b9c-865e-957420695c6d \
-            4e665972-b35d-5f56-9419-f4a24703f92f \
-            5ac5e153-b683-52aa-97e4-74ca1d78da54 \
-            678e0171-9ed0-5bf0-8fd0-ddc1ce3d911e \
-            aea38ef5-a2a4-5e1f-bc6c-3625a778e7b5 \
-            d08ef69f-f271-57d7-a058-c9f3fa7a429e \
-            f052c295-f331-5108-83b8-05cb7c100cc3; do
-            addr="module.management_groups[0].azapi_resource.policy_role_assignments[\"${id}\"]"
-            if grep -Fqx "$addr" "$state_file"; then
-              to_remove+=("$addr")
-            fi
-          done
-          if [ "${#to_remove[@]}" -gt 0 ]; then
-            echo "Removing ${#to_remove[@]} orphaned policy_role_assignments from state..."
-            terraform -chdir="${{inputs.root_module_folder_relative_path}}" state rm "${to_remove[@]}"
+
+          rt_addr='module.hub_and_spoke_vnet[0].module.gateway_route_table["primary"].azurerm_route_table.this'
+          rt_id='/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/routeTables/rt-hub-gw-centralus'
+          if ! grep -Fqx "$rt_addr" "$state_file"; then
+            echo "Importing existing route table rt-hub-gw-centralus into state..."
+            terraform -chdir="${{inputs.root_module_folder_relative_path}}" import -input=false "$rt_addr" "$rt_id"
           else
-            echo "No orphaned policy_role_assignments found in state."
+            echo "rt-hub-gw-centralus is already in state."
+          fi
+
+          pip_addr='module.hub_and_spoke_vnet[0].module.hub_and_spoke_vnet.module.nat_gateway["primary"].azapi_resource.public_ip["default"]'
+          pip_id='/subscriptions/6f05eb73-cfa6-4227-8b75-9f317e8048dd/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/publicIPAddresses/pip-natgw-hub-centralus?api-version=2025-03-01'
+          if ! grep -Fqx "$pip_addr" "$state_file"; then
+            echo "Checking if pip-natgw-hub-centralus exists in Azure to import into state..."
+            if ! terraform -chdir="${{inputs.root_module_folder_relative_path}}" import -input=false "$pip_addr" "$pip_id"; then
+              echo "pip-natgw-hub-centralus was not imported (not yet present in Azure); Terraform will create it."
+            fi
+          else
+            echo "pip-natgw-hub-centralus is already in state."
           fi
 
       - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
