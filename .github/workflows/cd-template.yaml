@@ -86,109 +86,6 @@ jobs:
             -force \
             "$LOCK_ID"
 
-      - name: Check For Existing Hub DNS Resources Missing From State
-        id: check_recovery
-        shell: bash
-        run: |
-          set -euo pipefail
-          state_file="$(mktemp)"
-          trap 'rm -f -- "$state_file"' EXIT
-          terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
-
-          need_check="false"
-          for addr in \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_outbound_endpoint.this["onprem"]' \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_dns_forwarding_ruleset.this["onprem-dns-forwarding-onprem"]' \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_forwarding_rule.this["onprem-dns-forwarding-onprem-corporate"]' \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_virtual_network_link.default["onprem-dns-forwarding-onprem"]' \
-            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].azapi_resource.private_dns_zone' \
-            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].module.virtual_network_links["auto_registration"].azapi_resource.private_dns_zone_network_link'; do
-            if ! grep -Fqx "$addr" "$state_file"; then
-              need_check="true"
-              break
-            fi
-          done
-          echo "need_check=${need_check}" >> "$GITHUB_OUTPUT"
-
-      - name: Sign in to Azure CLI For Recovery Import Check
-        if: steps.check_recovery.outputs.need_check == 'true'
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Generate Declarative Import Blocks For Existing Hub DNS Resources
-        if: steps.check_recovery.outputs.need_check == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          state_file="$(mktemp)"
-          trap 'rm -f -- "$state_file"' EXIT
-          terraform -chdir="${{inputs.root_module_folder_relative_path}}" state list > "$state_file"
-
-          import_file="${{inputs.root_module_folder_relative_path}}/_recovery_imports.tf"
-          rm -f "$import_file"
-
-          add_import_if_exists() {
-            local addr="$1"
-            local arm_id="$2"
-            local check_api="$3"
-            local import_id="$4"
-
-            if grep -Fqx "$addr" "$state_file"; then
-              return 0
-            fi
-            if az rest --method GET --url "https://management.azure.com${arm_id}?api-version=${check_api}" >/dev/null 2>&1; then
-              echo "Found ${arm_id} in Azure; adding declarative import block."
-              printf 'import {\n  to = %s\n  id = "%s"\n}\n\n' "$addr" "$import_id" >> "$import_file"
-            fi
-          }
-
-          sub="6f05eb73-cfa6-4227-8b75-9f317e8048dd"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_outbound_endpoint.this["onprem"]' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsResolvers/pdr-hub-dns-centralus/outboundEndpoints/dns-outbound" \
-            "2022-07-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsResolvers/pdr-hub-dns-centralus/outboundEndpoints/dns-outbound"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_dns_forwarding_ruleset.this["onprem-dns-forwarding-onprem"]' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem" \
-            "2022-07-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_forwarding_rule.this["onprem-dns-forwarding-onprem-corporate"]' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/forwardingRules/corporate" \
-            "2022-07-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/forwardingRules/corporate"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.dns_resolver["primary"].azurerm_private_dns_resolver_virtual_network_link.default["onprem-dns-forwarding-onprem"]' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/virtualNetworkLinks/default-dns-forwarding-onprem" \
-            "2022-07-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-centralus/providers/Microsoft.Network/dnsForwardingRulesets/dns-forwarding-onprem/virtualNetworkLinks/default-dns-forwarding-onprem"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].azapi_resource.private_dns_zone' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure" \
-            "2024-06-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure?api-version=2024-06-01"
-
-          add_import_if_exists \
-            'module.hub_and_spoke_vnet[0].module.private_dns_zone_auto_registration["primary"].module.virtual_network_links["auto_registration"].azapi_resource.private_dns_zone_network_link' \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure/virtualNetworkLinks/vnet-link-primary-auto-registration" \
-            "2024-06-01" \
-            "/subscriptions/${sub}/resourceGroups/rg-hub-dns-centralus/providers/Microsoft.Network/privateDnsZones/centralus.cuny.azure/virtualNetworkLinks/vnet-link-primary-auto-registration?api-version=2024-06-01"
-
-          if [ -f "$import_file" ]; then
-            cat "$import_file"
-          else
-            echo "No unimported existing Hub DNS resources found in Azure."
-          fi
-
       - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
         run: |
           # shellcheck disable=SC2086
@@ -278,6 +175,75 @@ jobs:
             sleep 10
           done
           exit 1
+
+      - name: Sign in to Azure CLI For Gateway State Check
+        if: inputs.terraform_action == 'apply'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Recover Failed ExpressRoute Gateway Provisioning State
+        if: inputs.terraform_action == 'apply'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sub="6f05eb73-cfa6-4227-8b75-9f317e8048dd"
+          rg="rg-hub-centralus"
+          gw="vgw-hub-er-centralus"
+
+          get_state() {
+            az network vnet-gateway show \
+              --subscription "$sub" \
+              --resource-group "$rg" \
+              --name "$gw" \
+              --query provisioningState \
+              -o tsv 2>/dev/null | tr -d '\r' || true
+          }
+
+          state="$(get_state)"
+          echo "Current provisioningState for ${gw}: ${state:-NotFound}"
+
+          # Wait if Azure currently has a background gateway operation in flight
+          for i in $(seq 1 30); do
+            if [ "$state" != "Updating" ]; then
+              break
+            fi
+            echo "Gateway ${gw} is Updating (poll ${i}/30); waiting 30s..."
+            sleep 30
+            state="$(get_state)"
+          done
+
+          # If stuck in Failed, run Microsoft's official GET+PUT no-op update (keeping current SKU) to restore Succeeded
+          if [ "$state" = "Failed" ]; then
+            echo "Gateway ${gw} is in Failed state; running no-op PUT recovery (keeping current SKU)..."
+            recovered="false"
+            for attempt in 1 2 3; do
+              if az network vnet-gateway update \
+                --subscription "$sub" \
+                --resource-group "$rg" \
+                --name "$gw" \
+                --set tags.deployed_by=terraform; then
+                recovered="true"
+                break
+              fi
+              echo "Gateway recovery attempt ${attempt}/3 failed; waiting 90s before retrying..."
+              sleep 90
+              state="$(get_state)"
+              if [ "$state" = "Succeeded" ]; then
+                recovered="true"
+                break
+              fi
+            done
+
+            final_state="$(get_state)"
+            echo "Post-recovery provisioningState for ${gw}: ${final_state:-Unknown}"
+            if [ "$recovered" != "true" ] || [ "$final_state" != "Succeeded" ]; then
+              echo "Gateway ${gw} could not be restored to Succeeded (state: ${final_state}). Check Azure Activity Log or recreate the gateway." >&2
+              exit 1
+            fi
+          fi
 
       - name: Terraform ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
         run: |
