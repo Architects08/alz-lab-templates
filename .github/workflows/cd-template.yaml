@@ -19,6 +19,10 @@ on:
         description: 'Optional stale Terraform state lock ID to force-unlock before planning'
         default: ''
         type: string
+      replace_resource_address:
+        description: 'Optional Terraform resource address to force-replace during plan (terraform plan -replace)'
+        default: ''
+        type: string
 
 jobs:
   plan:
@@ -87,15 +91,31 @@ jobs:
             "$LOCK_ID"
 
       - name: Terraform Plan for ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
+        shell: bash
+        env:
+          TERRAFORM_ACTION: ${{ inputs.terraform_action }}
+          REPLACE_RESOURCE_ADDRESS: ${{ inputs.replace_resource_address }}
         run: |
-          # shellcheck disable=SC2086
-          terraform \
-          -chdir="${{inputs.root_module_folder_relative_path}}" \
-          plan \
-          -out=tfplan \
-          -input=false \
-          -parallelism=2 \
-          ${{ inputs.terraform_action == 'destroy' && '-destroy' || '' }}
+          set -euo pipefail
+          if [ "$TERRAFORM_ACTION" = "destroy" ] && [ -n "$REPLACE_RESOURCE_ADDRESS" ]; then
+            echo "Cannot combine terraform_action=destroy with replace_resource_address." >&2
+            exit 1
+          fi
+          plan_args=(
+            "-chdir=${{inputs.root_module_folder_relative_path}}"
+            "plan"
+            "-out=tfplan"
+            "-input=false"
+            "-parallelism=2"
+          )
+          if [ "$TERRAFORM_ACTION" = "destroy" ]; then
+            plan_args+=("-destroy")
+          fi
+          if [ -n "$REPLACE_RESOURCE_ADDRESS" ]; then
+            echo "Planning forced replacement for: ${REPLACE_RESOURCE_ADDRESS}"
+            plan_args+=("-replace=${REPLACE_RESOURCE_ADDRESS}")
+          fi
+          terraform "${plan_args[@]}"
 
       - name: Create Module Artifact
         run: |
@@ -175,75 +195,6 @@ jobs:
             sleep 10
           done
           exit 1
-
-      - name: Sign in to Azure CLI For Gateway State Check
-        if: inputs.terraform_action == 'apply'
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Recover Failed ExpressRoute Gateway Provisioning State
-        if: inputs.terraform_action == 'apply'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sub="6f05eb73-cfa6-4227-8b75-9f317e8048dd"
-          rg="rg-hub-centralus"
-          gw="vgw-hub-er-centralus"
-
-          get_state() {
-            az network vnet-gateway show \
-              --subscription "$sub" \
-              --resource-group "$rg" \
-              --name "$gw" \
-              --query provisioningState \
-              -o tsv 2>/dev/null | tr -d '\r' || true
-          }
-
-          state="$(get_state)"
-          echo "Current provisioningState for ${gw}: ${state:-NotFound}"
-
-          # Wait if Azure currently has a background gateway operation in flight
-          for i in $(seq 1 30); do
-            if [ "$state" != "Updating" ]; then
-              break
-            fi
-            echo "Gateway ${gw} is Updating (poll ${i}/30); waiting 30s..."
-            sleep 30
-            state="$(get_state)"
-          done
-
-          # If stuck in Failed, run Microsoft's official GET+PUT no-op update (keeping current SKU) to restore Succeeded
-          if [ "$state" = "Failed" ]; then
-            echo "Gateway ${gw} is in Failed state; running no-op PUT recovery (keeping current SKU)..."
-            recovered="false"
-            for attempt in 1 2 3; do
-              if az network vnet-gateway update \
-                --subscription "$sub" \
-                --resource-group "$rg" \
-                --name "$gw" \
-                --set tags.deployed_by=terraform; then
-                recovered="true"
-                break
-              fi
-              echo "Gateway recovery attempt ${attempt}/3 failed; waiting 90s before retrying..."
-              sleep 90
-              state="$(get_state)"
-              if [ "$state" = "Succeeded" ]; then
-                recovered="true"
-                break
-              fi
-            done
-
-            final_state="$(get_state)"
-            echo "Post-recovery provisioningState for ${gw}: ${final_state:-Unknown}"
-            if [ "$recovered" != "true" ] || [ "$final_state" != "Succeeded" ]; then
-              echo "Gateway ${gw} could not be restored to Succeeded (state: ${final_state}). Check Azure Activity Log or recreate the gateway." >&2
-              exit 1
-            fi
-          fi
 
       - name: Terraform ${{ inputs.terraform_action == 'destroy' && 'Destroy' || 'Apply' }}
         run: |
